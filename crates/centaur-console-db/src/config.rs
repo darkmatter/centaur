@@ -58,9 +58,16 @@ pub async fn build_config(
     pool: &PgPool,
     values: SecretValues<'_>,
     subject: &Subject<'_>,
+    fallback_principal_id: Option<i64>,
     requester_id: Option<i64>,
 ) -> Result<Config> {
-    let loaded = load_credentials(pool, subject.principal_id, requester_id).await?;
+    let loaded = load_credentials(
+        pool,
+        subject.principal_id,
+        fallback_principal_id,
+        requester_id,
+    )
+    .await?;
     let mut credentials = Vec::with_capacity(loaded.len());
     for credential in loaded {
         let deliverable = if credential.kind == CredentialKind::Static {
@@ -122,7 +129,10 @@ pub async fn build_config(
     Ok(config)
 }
 
-fn source_value(source: &SecretSource, values: SecretValues<'_>) -> Result<Option<Value>> {
+pub(crate) fn source_value(
+    source: &SecretSource,
+    values: SecretValues<'_>,
+) -> Result<Option<Value>> {
     if source.source_type == "token_broker" {
         // A credential that has not minted an access token yet delivers nothing.
         let Some(raw) = source.broker_access_token.as_deref() else {

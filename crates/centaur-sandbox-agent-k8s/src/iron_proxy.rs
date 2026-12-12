@@ -5,12 +5,13 @@ use centaur_iron_proxy::{ProxyFragment, SourceKind, SourcePolicy};
 use centaur_sandbox_core::{
     ResourceRequirements, SandboxError, SandboxId, SandboxResult, SandboxSpec,
 };
+use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource,
-    EnvVar as K8sEnvVar, HTTPGetAction, KeyToPath, Pod, PodSpec, Probe, ProjectedVolumeSource,
-    ResourceClaim as K8sResourceClaim, ResourceRequirements as K8sResourceRequirements,
-    SecretEnvSource, SecretProjection, SecurityContext, Service, ServicePort, ServiceSpec, Volume,
-    VolumeMount, VolumeProjection,
+    EnvVar as K8sEnvVar, HTTPGetAction, KeyToPath, Pod, PodSpec, PodTemplateSpec, Probe,
+    ProjectedVolumeSource, ResourceClaim as K8sResourceClaim,
+    ResourceRequirements as K8sResourceRequirements, SecretEnvSource, SecretProjection,
+    SecurityContext, Service, ServicePort, ServiceSpec, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -103,6 +104,8 @@ pub struct IronProxyConfig {
     pub env_from_secret_names: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
     pub upstream_deny_cidrs: Vec<String>,
+    /// SSH listener settings for paired proxies; `None` leaves SSH off.
+    pub ssh: Option<crate::ssh::SshProxyConfig>,
     /// Address ranges of an external core database (for example RDS or Cloud
     /// SQL). Proxies may reach them on `database_port`; the public-upstream rule
     /// excludes private ranges, where managed databases usually live.
@@ -123,6 +126,10 @@ pub struct IronProxyConfig {
     /// sandboxes, and the labels of its pods. Unset allows no such egress.
     pub company_context_url: Option<String>,
     pub company_context_pod_labels: BTreeMap<String, String>,
+    /// In-cluster chart-renderer API that proxies may reach on behalf of
+    /// sandboxes, and the labels of its pods. Unset allows no such egress.
+    pub chart_renderer_url: Option<String>,
+    pub chart_renderer_pod_labels: BTreeMap<String, String>,
     pub resources: Option<ResourceRequirements>,
 }
 
@@ -144,6 +151,7 @@ impl IronProxyConfig {
             env_from_secret_names: Vec::new(),
             extra_env: BTreeMap::new(),
             upstream_deny_cidrs: Vec::new(),
+            ssh: None,
             database_cidrs: Vec::new(),
             database_pod_labels: BTreeMap::new(),
             database_namespace: None,
@@ -167,6 +175,11 @@ impl IronProxyConfig {
                 "app.kubernetes.io/component".to_owned(),
                 "company-context".to_owned(),
             )]),
+            chart_renderer_url: None,
+            chart_renderer_pod_labels: BTreeMap::from([(
+                "app.kubernetes.io/component".to_owned(),
+                "chart-renderer".to_owned(),
+            )]),
             resources: None,
         }
     }
@@ -174,8 +187,8 @@ impl IronProxyConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedIronProxy {
+    ssh: Option<crate::ssh::Identity>,
     proxy_host: String,
-    proxy_pod_name: String,
     proxy_port: u16,
     console_url: String,
     // iron-control principal OID this sandbox's proxy binds to.
@@ -271,7 +284,7 @@ impl AgentSandboxBackend {
                 replace_placeholders,
                 observability_enabled: spec.capabilities.observability_enabled,
             },
-        )))
+        )?))
     }
 
     /// Read the principal's effective config from iron-control for the
@@ -345,13 +358,7 @@ impl AgentSandboxBackend {
             .cloned();
         let pg = self.resolved_pg_for_recreation(Some(&sandbox));
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
-        let observability_enabled = resolve_resume_capability(
-            sandbox_observability_enabled(&sandbox, &self.config.container_name),
-            sandbox.metadata.labels.as_ref(),
-            OBSERVABILITY_ENABLED_LABEL,
-            "observability",
-            id.as_str(),
-        );
+        let observability_enabled = sandbox_observability_enabled(&sandbox);
         Ok(Some(self.resolved_iron_proxy_for_principal(
             id,
             principal_id,
@@ -362,7 +369,7 @@ impl AgentSandboxBackend {
                 replace_placeholders,
                 observability_enabled,
             },
-        )))
+        )?))
     }
 
     fn resolved_iron_proxy_for_principal(
@@ -372,10 +379,17 @@ impl AgentSandboxBackend {
         requester_principal_id: Option<String>,
         labels: BTreeMap<String, String>,
         runtime: ResolvedIronProxyRuntime,
-    ) -> ResolvedIronProxy {
-        ResolvedIronProxy {
+    ) -> SandboxResult<ResolvedIronProxy> {
+        let ssh = self
+            .config
+            .iron_proxy
+            .as_ref()
+            .and_then(|c| c.ssh.as_ref())
+            .map(|ssh| crate::ssh::Identity::derive(ssh, &iron_proxy_service_name(id)))
+            .transpose()?;
+        Ok(ResolvedIronProxy {
+            ssh,
             proxy_host: iron_proxy_service_name(id),
-            proxy_pod_name: new_iron_proxy_pod_name(id),
             proxy_port: PROXY_TUNNEL_PORT,
             console_url: self.config.iron_control.console_url.clone(),
             principal_id,
@@ -385,10 +399,22 @@ impl AgentSandboxBackend {
             replace_placeholders: runtime.replace_placeholders,
             management_api_key: new_proxy_management_api_key(),
             observability_enabled: runtime.observability_enabled,
-        }
+        })
     }
 
     pub(crate) async fn create_iron_proxy_resources(
+        &self,
+        id: &SandboxId,
+        resolved: Option<&ResolvedIronProxy>,
+    ) -> SandboxResult<()> {
+        self.start_iron_proxy_resources(id, resolved).await?;
+        self.wait_for_iron_proxy(id, resolved).await
+    }
+
+    /// Create the proxy's service, egress policies, and pod without waiting
+    /// for the pod to boot, so callers can overlap that boot with other work.
+    /// Pair with [`Self::wait_for_iron_proxy`].
+    pub(crate) async fn start_iron_proxy_resources(
         &self,
         id: &SandboxId,
         resolved: Option<&ResolvedIronProxy>,
@@ -423,23 +449,29 @@ impl AgentSandboxBackend {
                 iron_proxy.company_context_pod_labels.clone(),
             ));
         }
+        if let Some(url) = &iron_proxy.chart_renderer_url {
+            control_targets.push(control_plane_egress_target(
+                url,
+                &self.config.namespace,
+                iron_proxy.chart_renderer_pod_labels.clone(),
+            ));
+        }
         for policy in build_iron_proxy_network_policies(
             id,
             resolved,
             iron_proxy,
             &control_targets,
             self.config.otlp_egress.as_ref(),
-            resolved.observability_enabled,
         ) {
             self.network_policies()
                 .create(&PostParams::default(), &policy)
                 .await
                 .map_err(|err| map_kube_error("create iron-proxy network policy", err))?;
         }
-        self.pods()
+        self.deployments()
             .create(
                 &PostParams::default(),
-                &build_iron_proxy_pod(
+                &build_iron_proxy_deployment(
                     id,
                     iron_proxy,
                     resolved,
@@ -454,8 +486,21 @@ impl AgentSandboxBackend {
                 ),
             )
             .await
-            .map_err(|err| map_kube_error("create iron-proxy pod", err))?;
-        self.wait_until_proxy_running(resolved).await?;
+            .map_err(|err| map_kube_error("create iron-proxy deployment", err))?;
+        Ok(())
+    }
+
+    /// Wait until a proxy started by [`Self::start_iron_proxy_resources`] is
+    /// running and serving the resolved principal's config.
+    pub(crate) async fn wait_for_iron_proxy(
+        &self,
+        id: &SandboxId,
+        resolved: Option<&ResolvedIronProxy>,
+    ) -> SandboxResult<()> {
+        let (Some(resolved), Some(_)) = (resolved, self.config.iron_proxy.as_ref()) else {
+            return Ok(());
+        };
+        self.wait_until_proxy_running(id).await?;
         self.wait_for_cold_proxy_principal_applied(id, &resolved.principal_id)
             .await;
         Ok(())
@@ -494,12 +539,13 @@ impl AgentSandboxBackend {
         })
     }
 
-    /// Bind the per-sandbox proxy resources (pods, service, network policies)
-    /// to the Sandbox CR with ownerReferences so Kubernetes garbage-collects
-    /// them when the sandbox is deleted out-of-band (operator cleanup, a
-    /// future shutdownPolicy). They are created before the Sandbox CR exists
-    /// (the egress policies must precede the pod), so this runs as a separate
-    /// patch once the CR is available.
+    /// Bind the per-sandbox proxy resources (deployment, service, network
+    /// policies) to the Sandbox CR with ownerReferences so Kubernetes
+    /// garbage-collects them (cascading Deployment -> ReplicaSet -> Pod) when
+    /// the sandbox is deleted out-of-band (operator cleanup, a future
+    /// shutdownPolicy). They are created before the Sandbox CR exists (the
+    /// egress policies must precede the pod), so this runs as a separate patch
+    /// once the CR is available.
     pub(crate) async fn adopt_iron_proxy_resources(
         &self,
         id: &SandboxId,
@@ -519,26 +565,17 @@ impl AgentSandboxBackend {
             "metadata": { "ownerReferences": [owner_reference] },
         }));
         let mut failures = Vec::new();
-        let pods = self
-            .pods()
-            .list(&ListParams::default().labels(&format!(
-                "{IRON_PROXY_LABEL}=true,{SANDBOX_ID_LABEL}={}",
-                id.as_str()
-            )))
+        let deployment_name = iron_proxy_deployment_name(id);
+        if let Err(err) = self
+            .deployments()
+            .patch(&deployment_name, &params, &patch)
             .await
-            .map_err(|err| map_kube_error("list iron-proxy pods for adoption", err))?;
-        for pod in pods.items {
-            let Some(name) = pod.metadata.name else {
-                continue;
-            };
-            if let Err(err) = self.pods().patch(&name, &params, &patch).await
-                && !is_not_found(&err)
-            {
-                failures.push(format!(
-                    "pod {name}: {}",
-                    map_kube_error("adopt iron-proxy pod", err)
-                ));
-            }
+            && !is_not_found(&err)
+        {
+            failures.push(format!(
+                "deployment {deployment_name}: {}",
+                map_kube_error("adopt iron-proxy deployment", err)
+            ));
         }
         let service_name = iron_proxy_service_name(id);
         if let Err(err) = self.services().patch(&service_name, &params, &patch).await
@@ -549,10 +586,7 @@ impl AgentSandboxBackend {
                 map_kube_error("adopt iron-proxy service", err)
             ));
         }
-        for name in [
-            iron_proxy_sandbox_egress_policy_name(id),
-            iron_proxy_policy_name(id),
-        ] {
+        for name in iron_proxy_policy_names(id) {
             if let Err(err) = self.network_policies().patch(&name, &params, &patch).await
                 && !is_not_found(&err)
             {
@@ -589,6 +623,18 @@ impl AgentSandboxBackend {
                 .await;
         }
         let mut failures = Vec::new();
+        let deployment_name = iron_proxy_deployment_name(id);
+        if let Err(err) = self
+            .deployments()
+            .delete(&deployment_name, &DeleteParams::default())
+            .await
+            && !is_not_found(&err)
+        {
+            failures.push(format!(
+                "deployment {deployment_name}: {}",
+                map_kube_error("delete iron-proxy deployment", err)
+            ));
+        }
         if let Err(err) = self.delete_iron_proxy_pods_for_sandbox(id).await {
             failures.push(format!("pods: {err}"));
         }
@@ -604,10 +650,7 @@ impl AgentSandboxBackend {
                 map_kube_error("delete iron-proxy service", err)
             ));
         }
-        for name in [
-            iron_proxy_sandbox_egress_policy_name(id),
-            iron_proxy_policy_name(id),
-        ] {
+        for name in iron_proxy_policy_names(id) {
             if let Err(err) = self
                 .network_policies()
                 .delete(&name, &DeleteParams::default())
@@ -653,6 +696,38 @@ impl AgentSandboxBackend {
         let now = SystemTime::now();
         let mut reaped = BTreeMap::new();
         let proxy_selector = format!("{IRON_PROXY_LABEL}=true");
+        let deployments = self
+            .deployments()
+            .list(&ListParams::default().labels(&proxy_selector))
+            .await
+            .map_err(|err| map_kube_error("list deployments for orphan sweep", err))?;
+        let mut count = 0u32;
+        for deployment in deployments.items {
+            let metadata = &deployment.metadata;
+            if !is_orphan_proxy_resource(metadata, &live_sandboxes, now, grace) {
+                continue;
+            }
+            let name = metadata.name.clone().unwrap_or_default();
+            match self
+                .deployments()
+                .delete(&name, &DeleteParams::default())
+                .await
+            {
+                Ok(_) => {
+                    count += 1;
+                    tracing::info!(name, "deleted orphaned iron-proxy deployment");
+                }
+                Err(err) if is_not_found(&err) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        name,
+                        error = %map_kube_error("delete orphaned deployment", err),
+                        "failed to delete orphaned iron-proxy deployment"
+                    );
+                }
+            }
+        }
+        reaped.insert("deployment".to_owned(), count);
         let pods = self
             .pods()
             .list(&ListParams::default().labels(&proxy_selector))
@@ -878,15 +953,7 @@ impl AgentSandboxBackend {
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
         let observability_enabled = sandbox
             .as_ref()
-            .map(|sandbox| {
-                resolve_resume_capability(
-                    sandbox_observability_enabled(sandbox, &self.config.container_name),
-                    sandbox.metadata.labels.as_ref(),
-                    OBSERVABILITY_ENABLED_LABEL,
-                    "observability",
-                    id.as_str(),
-                )
-            })
+            .map(sandbox_observability_enabled)
             .unwrap_or_else(|| {
                 tracing::warn!(
                     sandbox_id = id.as_str(),
@@ -904,7 +971,7 @@ impl AgentSandboxBackend {
                 replace_placeholders,
                 observability_enabled,
             },
-        );
+        )?;
         self.create_iron_proxy_resources(id, Some(&resolved))
             .await?;
         if let Some(sandbox) = sandbox
@@ -1006,7 +1073,7 @@ impl AgentSandboxBackend {
     /// Cold-created sandboxes do not go through the warm-pool claim barrier,
     /// but the harness can make credentialed calls immediately after create
     /// returns. Ask the proxy to report the requested principal's config before
-    /// creating the sandbox pod. If the management API cannot prove readiness,
+    /// create returns. If the management API cannot prove readiness,
     /// fall back to the fixed delay instead of failing the sandbox create.
     async fn wait_for_cold_proxy_principal_applied(&self, id: &SandboxId, principal_id: &str) {
         let started = Instant::now();
@@ -1116,15 +1183,43 @@ impl AgentSandboxBackend {
             .list(&params)
             .await
             .map_err(|err| map_kube_error("list iron-proxy pods", err))?;
+        let expected_proxy_id = self.proxy_ids.lock().await.get(id.as_str()).cloned();
         Ok(pods
             .items
             .iter()
-            .find_map(proxy_management_endpoint_from_pod))
+            .find(|pod| {
+                expected_proxy_id.as_deref().is_none_or(|expected| {
+                    proxy_id_from_metadata(&pod.metadata).as_deref() == Some(expected)
+                }) && pod_running(pod)
+            })
+            .and_then(proxy_management_endpoint_from_pod)
+            .or_else(|| {
+                pods.items
+                    .iter()
+                    .find_map(proxy_management_endpoint_from_pod)
+            }))
     }
 
     async fn proxy_id_for_sandbox(&self, id: &SandboxId) -> SandboxResult<Option<String>> {
         if let Some(proxy_id) = self.proxy_ids.lock().await.get(id.as_str()).cloned() {
             return Ok(Some(proxy_id));
+        }
+        match self
+            .deployments()
+            .get(&iron_proxy_deployment_name(id))
+            .await
+        {
+            Ok(deployment) => {
+                if let Some(proxy_id) = proxy_id_from_metadata(&deployment.metadata) {
+                    self.proxy_ids
+                        .lock()
+                        .await
+                        .insert(id.as_str().to_owned(), proxy_id.clone());
+                    return Ok(Some(proxy_id));
+                }
+            }
+            Err(err) if is_not_found(&err) => {}
+            Err(err) => return Err(map_kube_error("get iron-proxy deployment", err)),
         }
         let params = ListParams::default().labels(&format!(
             "{IRON_PROXY_LABEL}=true,{SANDBOX_ID_LABEL}={}",
@@ -1136,14 +1231,7 @@ impl AgentSandboxBackend {
             .await
             .map_err(|err| map_kube_error("list iron-proxy pods", err))?;
         for pod in pods.items {
-            if let Some(proxy_id) = pod
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|annotations| annotations.get(IRON_CONTROL_PROXY_ID_ANNOTATION))
-                .filter(|value| !value.trim().is_empty())
-            {
-                let proxy_id = proxy_id.to_owned();
+            if let Some(proxy_id) = proxy_id_from_metadata(&pod.metadata) {
                 self.proxy_ids
                     .lock()
                     .await
@@ -1155,6 +1243,74 @@ impl AgentSandboxBackend {
     }
 
     async fn has_usable_iron_proxy_resources(&self, id: &SandboxId) -> SandboxResult<bool> {
+        let deployment = match self
+            .deployments()
+            .get(&iron_proxy_deployment_name(id))
+            .await
+        {
+            Ok(deployment) => deployment,
+            Err(err) if is_not_found(&err) => return Ok(false),
+            Err(err) => return Err(map_kube_error("get iron-proxy deployment", err)),
+        };
+        if deployment.spec.replicas.unwrap_or(1) <= 0 {
+            return Ok(false);
+        }
+        match self.services().get(&iron_proxy_service_name(id)).await {
+            Ok(_) => {}
+            Err(err) if is_not_found(&err) => return Ok(false),
+            Err(err) => return Err(map_kube_error("get iron-proxy service", err)),
+        }
+        let ready_replicas = deployment
+            .status
+            .as_ref()
+            .and_then(|status| status.ready_replicas)
+            .unwrap_or(0);
+        if ready_replicas <= 0 {
+            // The Deployment exists and owns recovery (e.g. a node drain just
+            // evicted its pod). Wait for a replacement pod to become ready
+            // instead of tearing down and recreating the Deployment, while
+            // avoiding blocking when a pod is already ready (e.g. during an
+            // observability label rollout on a warm claim).
+            self.wait_until_proxy_running(id).await?;
+        }
+        Ok(true)
+    }
+
+    /// Label a running sandbox's proxy Deployment and pods for observability.
+    /// Patching the live pod applies the observability egress policy
+    /// immediately; patching the Deployment's pod template ensures replacement
+    /// pods after a node drain keep the label too. Missing resources are left
+    /// to proxy repair, which rebuilds them from the sandbox's recorded label.
+    pub(crate) async fn label_iron_proxy_for_observability(
+        &self,
+        id: &SandboxId,
+    ) -> SandboxResult<()> {
+        if self.config.iron_proxy.is_none() {
+            return Ok(());
+        }
+        let deployment_name = iron_proxy_deployment_name(id);
+        let deployment_patch = Patch::Merge(json!({
+            "metadata": { "labels": { OBSERVABILITY_ENABLED_LABEL: "true" } },
+            "spec": {
+                "template": {
+                    "metadata": { "labels": { OBSERVABILITY_ENABLED_LABEL: "true" } },
+                },
+            },
+        }));
+        match self
+            .deployments()
+            .patch(&deployment_name, &PatchParams::default(), &deployment_patch)
+            .await
+        {
+            Ok(_) => {}
+            Err(err) if is_not_found(&err) => {}
+            Err(err) => {
+                return Err(map_kube_error(
+                    "label iron-proxy deployment for observability",
+                    err,
+                ));
+            }
+        }
         let params = ListParams::default().labels(&format!(
             "{IRON_PROXY_LABEL}=true,{SANDBOX_ID_LABEL}={}",
             id.as_str()
@@ -1164,14 +1320,26 @@ impl AgentSandboxBackend {
             .list(&params)
             .await
             .map_err(|err| map_kube_error("list iron-proxy pods", err))?;
-        if !pods.items.iter().any(pod_running) {
-            return Ok(false);
+        let label_patch = Patch::Merge(json!({
+            "metadata": { "labels": { OBSERVABILITY_ENABLED_LABEL: "true" } },
+        }));
+        for name in pods.items.into_iter().filter_map(|pod| pod.metadata.name) {
+            match self
+                .pods()
+                .patch(&name, &PatchParams::default(), &label_patch)
+                .await
+            {
+                Ok(_) => {}
+                Err(err) if is_not_found(&err) => {}
+                Err(err) => {
+                    return Err(map_kube_error(
+                        "label iron-proxy pod for observability",
+                        err,
+                    ));
+                }
+            }
         }
-        match self.services().get(&iron_proxy_service_name(id)).await {
-            Ok(_) => Ok(true),
-            Err(err) if is_not_found(&err) => Ok(false),
-            Err(err) => Err(map_kube_error("get iron-proxy service", err)),
-        }
+        Ok(())
     }
 
     async fn patch_iron_control_principal_annotation(
@@ -1196,6 +1364,10 @@ impl AgentSandboxBackend {
             .await
             .map(|_| ())
             .map_err(|err| map_kube_error("patch sandbox iron-control principal", err))
+    }
+
+    fn deployments(&self) -> Api<Deployment> {
+        Api::namespaced(self.client.clone(), &self.config.namespace)
     }
 
     fn services(&self) -> Api<Service> {
@@ -1241,22 +1413,25 @@ impl AgentSandboxBackend {
         }
     }
 
-    async fn wait_until_proxy_running(&self, resolved: &ResolvedIronProxy) -> SandboxResult<()> {
+    async fn wait_until_proxy_running(&self, id: &SandboxId) -> SandboxResult<()> {
+        let deployment_name = iron_proxy_deployment_name(id);
         let deadline = Instant::now() + self.config.ready_timeout;
         loop {
-            match self.pods().get(&resolved.proxy_pod_name).await {
-                Ok(pod) if pod_running(&pod) => return Ok(()),
-                Ok(pod) if pod_stopped(&pod) => {
+            match self.deployments().get(&deployment_name).await {
+                Ok(deployment) if deployment_ready(&deployment) => return Ok(()),
+                Ok(deployment) if Instant::now() >= deadline => {
+                    let ready = deployment
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.ready_replicas)
+                        .unwrap_or(0);
+                    let unavailable = deployment
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.unavailable_replicas)
+                        .unwrap_or(0);
                     return Err(SandboxError::NotReady(format!(
-                        "iron-proxy pod {} reached terminal state before running",
-                        resolved.proxy_pod_name
-                    )));
-                }
-                Ok(pod) if Instant::now() >= deadline => {
-                    return Err(SandboxError::NotReady(format!(
-                        "iron-proxy pod {} did not become running before timeout; latest phase: {:?}",
-                        resolved.proxy_pod_name,
-                        pod.status.and_then(|status| status.phase)
+                        "iron-proxy deployment {deployment_name} did not become ready before timeout (ready_replicas={ready}, unavailable_replicas={unavailable})"
                     )));
                 }
                 Ok(_) => sleep(Duration::from_millis(500)).await,
@@ -1265,11 +1440,10 @@ impl AgentSandboxBackend {
                 }
                 Err(err) if is_not_found(&err) => {
                     return Err(SandboxError::NotReady(format!(
-                        "iron-proxy pod {} was not created before timeout",
-                        resolved.proxy_pod_name
+                        "iron-proxy deployment {deployment_name} was not created before timeout"
                     )));
                 }
-                Err(err) => return Err(map_kube_error("wait iron-proxy pod", err)),
+                Err(err) => return Err(map_kube_error("wait iron-proxy deployment", err)),
             }
         }
     }
@@ -1429,6 +1603,13 @@ fn new_proxy_management_api_key() -> String {
 }
 
 pub(crate) fn apply_proxy_env(spec: &mut SandboxSpec, resolved: &ResolvedIronProxy) {
+    if let Some(ssh) = &resolved.ssh {
+        set_env(
+            spec,
+            "CENTAUR_SSH",
+            &ssh.sandbox(&resolved.proxy_host).to_string(),
+        );
+    }
     let mut no_proxy_extra = current_env_values(spec, ["NO_PROXY", "no_proxy"]);
     // The harness exports OTLP traces (usage/cost spans) straight to the
     // collector; routing them through iron-proxy fails (plain-HTTP forwards
@@ -1489,24 +1670,34 @@ struct ProxyPodScheduling<'a> {
     priority_class_name: Option<&'a str>,
 }
 
-fn build_iron_proxy_pod(
+fn build_iron_proxy_deployment(
     id: &SandboxId,
     iron_proxy: &IronProxyConfig,
     resolved: &ResolvedIronProxy,
     sync: &ProxySyncEnv,
     scheduling: ProxyPodScheduling<'_>,
-) -> Pod {
+) -> Deployment {
     // Start from the operator annotations, then insert the proxy binding
     // annotations last so they always win over any operator key collision.
-    let mut annotations = scheduling.annotations.clone();
-    annotations.insert(
+    let mut pod_annotations = scheduling.annotations.clone();
+    pod_annotations.insert(
         IRON_CONTROL_PROXY_ID_ANNOTATION.to_owned(),
         sync.proxy_id.clone(),
     );
-    annotations.insert(
+    pod_annotations.insert(
         crate::IRON_CONTROL_PRINCIPAL_ANNOTATION.to_owned(),
         resolved.principal_id.clone(),
     );
+    let deployment_annotations = BTreeMap::from([
+        (
+            IRON_CONTROL_PROXY_ID_ANNOTATION.to_owned(),
+            sync.proxy_id.clone(),
+        ),
+        (
+            crate::IRON_CONTROL_PRINCIPAL_ANNOTATION.to_owned(),
+            resolved.principal_id.clone(),
+        ),
+    ]);
     let runtime_class = scheduling
         .runtime_class_name
         .map(str::trim)
@@ -1517,35 +1708,51 @@ fn build_iron_proxy_pod(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
-    Pod {
+    // Selector omits the observability label so it stays immutable when
+    // observability is granted to a warm sandbox after create.
+    let selector_labels = iron_proxy_labels(id, false);
+    let pod_labels = iron_proxy_labels(id, resolved.observability_enabled);
+    Deployment {
         metadata: object_meta_with_annotations(
-            resolved.proxy_pod_name.clone(),
-            iron_proxy_labels(id, resolved.observability_enabled),
-            annotations,
+            iron_proxy_deployment_name(id),
+            pod_labels.clone(),
+            deployment_annotations,
         ),
-        spec: Some(PodSpec {
-            automount_service_account_token: Some(false),
-            // OnFailure so a crashed/OOM-killed proxy container is restarted
-            // in place (same pod IP, Service keeps routing) instead of leaving
-            // the pod Failed and the sandbox with no egress for the rest of
-            // the session: nothing repairs a dead proxy until the next
-            // execute. A 512Mi limit + Never turned proxy OOM kills into 40+
-            // mid-turn "stream disconnected" failures (2026-08-27/28,
-            // prd-centaur-na).
-            restart_policy: Some("OnFailure".to_owned()),
-            containers: vec![iron_proxy_container(iron_proxy, resolved, sync)],
-            volumes: Some(iron_proxy_volumes(iron_proxy)),
-            // Co-locate the per-sandbox proxy with its sandbox: it scales 1:1
-            // with sandboxes and processes untrusted traffic, so it must share
-            // the same node pool / RuntimeClass (e.g. gVisor) constraints.
-            node_selector: (!scheduling.node_selector.is_empty())
-                .then(|| scheduling.node_selector.clone()),
-            tolerations: (!scheduling.tolerations.is_empty())
-                .then(|| scheduling.tolerations.to_vec()),
-            runtime_class_name: runtime_class,
-            priority_class_name: priority_class,
+        spec: DeploymentSpec {
+            replicas: Some(1),
+            // Keep no stale ReplicaSets around if the template is ever patched
+            // (for example when enabling observability on a warm sandbox).
+            revision_history_limit: Some(0),
+            selector: label_selector(selector_labels),
+            template: PodTemplateSpec {
+                metadata: Some(ObjectMeta {
+                    labels: Some(pod_labels),
+                    annotations: Some(pod_annotations),
+                    ..Default::default()
+                }),
+                spec: Some(PodSpec {
+                    automount_service_account_token: Some(false),
+                    // Deployment pods require Always; kubelet restarts crashed
+                    // or OOM-killed containers in place, and the Deployment's
+                    // ReplicaSet recreates the pod on another node if its node
+                    // is drained or lost.
+                    restart_policy: Some("Always".to_owned()),
+                    containers: vec![iron_proxy_container(iron_proxy, resolved, sync)],
+                    volumes: Some(iron_proxy_volumes(iron_proxy)),
+                    // Co-locate the per-sandbox proxy with its sandbox: it scales 1:1
+                    // with sandboxes and processes untrusted traffic, so it must share
+                    // the same node pool / RuntimeClass (e.g. gVisor) constraints.
+                    node_selector: (!scheduling.node_selector.is_empty())
+                        .then(|| scheduling.node_selector.clone()),
+                    tolerations: (!scheduling.tolerations.is_empty())
+                        .then(|| scheduling.tolerations.to_vec()),
+                    runtime_class_name: runtime_class,
+                    priority_class_name: priority_class,
+                    ..Default::default()
+                }),
+            },
             ..Default::default()
-        }),
+        },
         ..Default::default()
     }
 }
@@ -1563,7 +1770,10 @@ fn iron_proxy_container(
         env_from: iron_proxy_env_from(iron_proxy),
         resources: iron_proxy.resources.as_ref().and_then(container_resources),
         ports: Some(container_ports(resolved)),
-        readiness_probe: Some(health_probe(Some(5), Some(30))),
+        // Probe every second so cold creates see readiness as soon as the
+        // proxy is up (a 5s period added ~4s per create). The threshold keeps
+        // the same 150s failure tolerance.
+        readiness_probe: Some(health_probe(Some(1), Some(150))),
         liveness_probe: Some(health_probe(None, None)),
         security_context: Some(SecurityContext {
             allow_privilege_escalation: Some(false),
@@ -1695,6 +1905,15 @@ fn iron_proxy_env_vars(
             env.insert(name.to_owned(), env_var(name, value));
         }
     }
+    if let Some(ssh) = &resolved.ssh {
+        env.insert(
+            "IRON_SSH_CONFIG_JSON".into(),
+            env_var(
+                "IRON_SSH_CONFIG_JSON",
+                &ssh.proxy(&sync.control_url).to_string(),
+            ),
+        );
+    }
     env.into_values().collect()
 }
 
@@ -1748,6 +1967,7 @@ fn secret_file_projection(secret_name: &str, key: &str, path: &str) -> VolumePro
                 key: key.to_owned(),
                 path: path.to_owned(),
                 mode: None,
+                user: None,
             }]),
             ..Default::default()
         }),
@@ -1757,6 +1977,9 @@ fn secret_file_projection(secret_name: &str, key: &str, path: &str) -> VolumePro
 
 fn build_iron_proxy_service(id: &SandboxId, resolved: &ResolvedIronProxy) -> Service {
     let mut ports = vec![service_port("proxy", resolved.proxy_port)];
+    if resolved.ssh.is_some() {
+        ports.push(service_port("ssh", 2222));
+    }
     if let Some(pg) = &resolved.pg {
         ports.push(service_port("pg", pg.port));
     }
@@ -1780,12 +2003,14 @@ fn build_iron_proxy_network_policies(
     iron_proxy: &IronProxyConfig,
     control_targets: &[ControlPlaneEgressTarget],
     otlp_egress: Option<&OtlpEgressTarget>,
-    observability_enabled: bool,
 ) -> Vec<NetworkPolicy> {
+    // Selectors omit the observability label so they match the proxy pod
+    // whether or not it has observability.
+    let proxy_labels = iron_proxy_labels(id, false);
     let sandbox_to_proxy_ports = sandbox_to_proxy_ports(resolved);
     let sandbox_egress = vec![
         egress_to(
-            vec![pod_peer(iron_proxy_labels(id, observability_enabled))],
+            vec![pod_peer(proxy_labels.clone())],
             sandbox_to_proxy_ports.clone(),
         ),
         dns_egress_rule(),
@@ -1804,12 +2029,9 @@ fn build_iron_proxy_network_policies(
             }),
         },
         NetworkPolicy {
-            metadata: object_meta(
-                iron_proxy_policy_name(id),
-                iron_proxy_labels(id, observability_enabled),
-            ),
+            metadata: object_meta(iron_proxy_policy_name(id), proxy_labels.clone()),
             spec: Some(NetworkPolicySpec {
-                pod_selector: Some(label_selector(iron_proxy_labels(id, observability_enabled))),
+                pod_selector: Some(label_selector(proxy_labels.clone())),
                 policy_types: Some(vec!["Ingress".to_owned(), "Egress".to_owned()]),
                 ingress: Some(vec![
                     NetworkPolicyIngressRule {
@@ -1823,12 +2045,18 @@ fn build_iron_proxy_network_policies(
                         ports: Some(vec![network_port(PROXY_MANAGEMENT_PORT)]),
                     },
                 ]),
-                egress: Some(proxy_egress_rules(
-                    iron_proxy,
-                    control_targets,
-                    otlp_egress,
-                    observability_enabled,
-                )),
+                egress: Some(proxy_egress_rules(iron_proxy, control_targets)),
+            }),
+        },
+        // Applies only once the proxy pod carries the observability label,
+        // so granting observability to a running sandbox is a relabel.
+        NetworkPolicy {
+            metadata: object_meta(iron_proxy_observability_policy_name(id), proxy_labels),
+            spec: Some(NetworkPolicySpec {
+                pod_selector: Some(label_selector(iron_proxy_labels(id, true))),
+                policy_types: Some(vec!["Egress".to_owned()]),
+                egress: Some(observability_egress_rules(iron_proxy, otlp_egress)),
+                ..Default::default()
             }),
         },
     ]
@@ -1837,14 +2065,13 @@ fn build_iron_proxy_network_policies(
 fn sandbox_to_proxy_ports(resolved: &ResolvedIronProxy) -> Vec<NetworkPolicyPort> {
     std::iter::once(network_port(resolved.proxy_port))
         .chain(resolved.pg.as_ref().map(|pg| network_port(pg.port)))
+        .chain(resolved.ssh.as_ref().map(|_| network_port(2222)))
         .collect()
 }
 
 fn proxy_egress_rules(
     iron_proxy: &IronProxyConfig,
     control_targets: &[ControlPlaneEgressTarget],
-    otlp_egress: Option<&OtlpEgressTarget>,
-    observability_enabled: bool,
 ) -> Vec<NetworkPolicyEgressRule> {
     // Console and proxy-sync can use different pods and ports. Allow both
     // explicitly; public upstream rules exclude private/cluster CIDRs.
@@ -1878,18 +2105,6 @@ fn proxy_egress_rules(
             vec![network_port(iron_proxy.database_port)],
         ));
     }
-    if observability_enabled {
-        rules.push(egress_to(
-            vec![pod_peer(iron_proxy.api_pod_labels.clone())],
-            vec![network_port(8000), network_port(8080)],
-        ));
-        if let Some(target) = otlp_egress {
-            rules.push(egress_to(
-                vec![namespace_peer(&target.namespace)],
-                vec![network_port(target.port)],
-            ));
-        }
-    }
     if matches!(
         iron_proxy.source_policy.kind,
         SourceKind::OnePasswordConnect
@@ -1900,6 +2115,23 @@ fn proxy_egress_rules(
                 iron_proxy.op_connect_app_name.clone(),
             )]))],
             vec![network_port(iron_proxy.op_connect_port)],
+        ));
+    }
+    rules
+}
+
+fn observability_egress_rules(
+    iron_proxy: &IronProxyConfig,
+    otlp_egress: Option<&OtlpEgressTarget>,
+) -> Vec<NetworkPolicyEgressRule> {
+    let mut rules = vec![egress_to(
+        vec![pod_peer(iron_proxy.api_pod_labels.clone())],
+        vec![network_port(8000), network_port(8080)],
+    )];
+    if let Some(target) = otlp_egress {
+        rules.push(egress_to(
+            vec![namespace_peer(&target.namespace)],
+            vec![network_port(target.port)],
         ));
     }
     rules
@@ -2081,62 +2313,16 @@ fn pg_from_sandbox_env(
     pg_from_sandbox_dsn(dsn, listen, port)
 }
 
-pub(crate) fn sandbox_observability_enabled(
-    sandbox: &crate::crd::Sandbox,
-    container_name: &str,
-) -> Option<bool> {
-    sandbox_env_value(
-        sandbox,
-        "CENTAUR_SANDBOX_OBSERVABILITY_ENABLED",
-        container_name,
-    )
-    .and_then(|value| value.parse().ok())
-}
-
-/// Prefer a present, parseable capability env. When env is missing/invalid,
-/// fall back to the sandbox CR label (`"true"` => enabled; absent => disabled).
-/// Never default missing state to enabled (fail closed).
-pub(crate) fn resolve_resume_capability(
-    env_enabled: Option<bool>,
-    labels: Option<&BTreeMap<String, String>>,
-    label_key: &str,
-    capability: &str,
-    sandbox_id: &str,
-) -> bool {
-    if let Some(enabled) = env_enabled {
-        return enabled;
-    }
-    let label_enabled = labels
-        .and_then(|labels| labels.get(label_key))
-        .is_some_and(|value| value == "true");
-    tracing::warn!(
-        sandbox_id,
-        capability,
-        label_key,
-        label_enabled,
-        "sandbox capability env missing or invalid; using CR label fallback (fail closed when absent)"
-    );
-    label_enabled
-}
-
-fn sandbox_env_value(
-    sandbox: &crate::crd::Sandbox,
-    name: &str,
-    fallback_container_name: &str,
-) -> Option<String> {
+/// Observability is recorded as the Sandbox CR label: set at create for an
+/// observability-capable sandbox and added when a warm sandbox is granted it.
+/// Absent means disabled (fail closed).
+pub(crate) fn sandbox_observability_enabled(sandbox: &crate::crd::Sandbox) -> bool {
     sandbox
-        .spec
-        .pod_template
-        .spec
-        .containers
-        .iter()
-        .find(|container| container.name == fallback_container_name)
-        .or_else(|| sandbox.spec.pod_template.spec.containers.first())?
-        .env
-        .as_ref()?
-        .iter()
-        .find(|env| env.name == name)
-        .and_then(|env| env.value.clone())
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(OBSERVABILITY_ENABLED_LABEL))
+        .is_some_and(|value| value == "true")
 }
 
 fn pg_from_sandbox_dsn(dsn: &str, listen: &str, port: u16) -> Option<ResolvedPg> {
@@ -2204,10 +2390,12 @@ fn url_port(value: &str) -> Option<u16> {
 }
 
 fn pod_running(pod: &Pod) -> bool {
-    pod.status
-        .as_ref()
-        .and_then(|status| status.phase.as_deref())
-        .is_some_and(|phase| phase.eq_ignore_ascii_case("running"))
+    pod.metadata.deletion_timestamp.is_none()
+        && pod
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref())
+            .is_some_and(|phase| phase.eq_ignore_ascii_case("running"))
         && pod
             .status
             .as_ref()
@@ -2219,13 +2407,31 @@ fn pod_running(pod: &Pod) -> bool {
             })
 }
 
-fn pod_stopped(pod: &Pod) -> bool {
-    pod.status
+fn deployment_ready(deployment: &Deployment) -> bool {
+    let desired = deployment.spec.replicas.unwrap_or(1);
+    if desired <= 0 {
+        return false;
+    }
+    let Some(status) = deployment.status.as_ref() else {
+        return false;
+    };
+    let observed_matches = match (deployment.metadata.generation, status.observed_generation) {
+        (Some(generation), Some(observed)) => observed >= generation,
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    observed_matches
+        && status.updated_replicas.unwrap_or(0) >= desired
+        && status.ready_replicas.unwrap_or(0) >= desired
+}
+
+fn proxy_id_from_metadata(metadata: &ObjectMeta) -> Option<String> {
+    metadata
+        .annotations
         .as_ref()
-        .and_then(|status| status.phase.as_deref())
-        .is_some_and(|phase| {
-            phase.eq_ignore_ascii_case("succeeded") || phase.eq_ignore_ascii_case("failed")
-        })
+        .and_then(|annotations| annotations.get(IRON_CONTROL_PROXY_ID_ANNOTATION))
+        .filter(|value| !value.trim().is_empty())
+        .cloned()
 }
 
 /// Whether a labeled iron-proxy resource is orphaned: its sandbox has no
@@ -2389,12 +2595,12 @@ fn container_ports(resolved: &ResolvedIronProxy) -> Vec<ContainerPort> {
     ports
 }
 
-fn iron_proxy_service_name(id: &SandboxId) -> String {
+fn iron_proxy_deployment_name(id: &SandboxId) -> String {
     format!("{}-proxy", id.as_str())
 }
 
-fn new_iron_proxy_pod_name(id: &SandboxId) -> String {
-    format!("{}-proxy-{}", id.as_str(), unique_suffix())
+fn iron_proxy_service_name(id: &SandboxId) -> String {
+    format!("{}-proxy", id.as_str())
 }
 
 fn iron_proxy_sandbox_egress_policy_name(id: &SandboxId) -> String {
@@ -2403,6 +2609,18 @@ fn iron_proxy_sandbox_egress_policy_name(id: &SandboxId) -> String {
 
 fn iron_proxy_policy_name(id: &SandboxId) -> String {
     format!("{}-proxy-net", id.as_str())
+}
+
+fn iron_proxy_observability_policy_name(id: &SandboxId) -> String {
+    format!("{}-proxy-observability", id.as_str())
+}
+
+fn iron_proxy_policy_names(id: &SandboxId) -> [String; 3] {
+    [
+        iron_proxy_sandbox_egress_policy_name(id),
+        iron_proxy_policy_name(id),
+        iron_proxy_observability_policy_name(id),
+    ]
 }
 
 fn sandbox_labels(id: &SandboxId) -> BTreeMap<String, String> {
@@ -2427,7 +2645,7 @@ fn iron_proxy_labels(id: &SandboxId, observability_enabled: bool) -> BTreeMap<St
 /// Whether a sandbox's annotations already record the requested proxy binding,
 /// so the ensure path can skip a redundant reassignment. An absent requester
 /// annotation means "no requester" and compares equal to `None`, keeping
-/// label-less sessions (tool-host, non-Slack) on the skip path. Any label
+/// label-less (non-Slack) sessions on the skip path. Any label
 /// refresh always reassigns, mirroring the pre-requester behavior.
 fn proxy_binding_matches(
     annotations: Option<&BTreeMap<String, String>>,
@@ -2442,14 +2660,6 @@ fn proxy_binding_matches(
     assigned_principal.map(String::as_str) == Some(principal_id)
         && assigned_requester.map(String::as_str) == requester_principal_id
         && labels.is_empty()
-}
-
-fn unique_suffix() -> String {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    format!("{millis}")
 }
 
 #[cfg(test)]
@@ -2469,8 +2679,8 @@ mod tests {
 
     fn resolved() -> ResolvedIronProxy {
         ResolvedIronProxy {
+            ssh: None,
             proxy_host: "asbx-test-iron-proxy".to_owned(),
-            proxy_pod_name: "asbx-test-iron-proxy-1".to_owned(),
             proxy_port: 8080,
             console_url: "http://console:3000".to_owned(),
             principal_id: "principal".to_owned(),
@@ -2481,6 +2691,34 @@ mod tests {
             management_api_key: "test-management-key".to_owned(),
             observability_enabled: true,
         }
+    }
+
+    #[test]
+    fn ssh_ports_and_credentials_are_scoped_to_the_paired_proxy() {
+        let mut target = resolved();
+        target.ssh = Some(crate::ssh::Identity::fixture("test-sandbox"));
+        let service = build_iron_proxy_service(&SandboxId::new("test"), &target);
+        assert!(
+            service
+                .spec
+                .unwrap()
+                .ports
+                .unwrap()
+                .iter()
+                .any(|p| p.port == 2222)
+        );
+        assert!(
+            sandbox_to_proxy_ports(&target)
+                .iter()
+                .any(|p| p.port == Some(IntOrString::Int(2222)))
+        );
+        let identity = target.ssh.as_ref().unwrap();
+        let sandbox = identity.sandbox(&target.proxy_host);
+        let proxy = identity.proxy("http://sync");
+        assert_ne!(sandbox["private_key"], proxy["host_key"]["value"]);
+        assert!(proxy.get("upstream_deny_cidrs").is_none());
+        assert!(sandbox.get("host_key").is_some());
+        assert!(!sandbox.to_string().contains("control_plane"));
     }
 
     fn resolved_with_observability(observability_enabled: bool) -> ResolvedIronProxy {
@@ -2701,9 +2939,10 @@ mod tests {
             token: "proxy-token".to_owned(),
         };
 
-        let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved(), &sync, no_scheduling());
+        let deployment =
+            build_iron_proxy_deployment(&id, &iron_proxy, &resolved(), &sync, no_scheduling());
 
-        let resources = pod.spec.as_ref().unwrap().containers[0]
+        let resources = deployment.spec.template.spec.as_ref().unwrap().containers[0]
             .resources
             .as_ref()
             .unwrap();
@@ -2744,8 +2983,11 @@ mod tests {
             })
         );
 
-        let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved(), &sync, no_scheduling());
-        let volume = pod
+        let deployment =
+            build_iron_proxy_deployment(&id, &iron_proxy, &resolved(), &sync, no_scheduling());
+        let volume = deployment
+            .spec
+            .template
             .spec
             .unwrap()
             .volumes
@@ -2792,9 +3034,14 @@ mod tests {
             token: "proxy-token".to_owned(),
         };
 
-        let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved(), &sync, no_scheduling());
+        let deployment =
+            build_iron_proxy_deployment(&id, &iron_proxy, &resolved(), &sync, no_scheduling());
 
-        assert!(pod.spec.as_ref().unwrap().containers[0].resources.is_none());
+        assert!(
+            deployment.spec.template.spec.as_ref().unwrap().containers[0]
+                .resources
+                .is_none()
+        );
     }
 
     #[test]
@@ -2808,14 +3055,37 @@ mod tests {
             token: "proxy-token".to_owned(),
         };
 
-        let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved, &sync, no_scheduling());
+        let deployment =
+            build_iron_proxy_deployment(&id, &iron_proxy, &resolved, &sync, no_scheduling());
         assert_eq!(
-            pod.metadata
+            deployment
+                .metadata
                 .labels
                 .as_ref()
                 .and_then(|labels| labels.get(OBSERVABILITY_ENABLED_LABEL))
                 .map(String::as_str),
             Some("true")
+        );
+        let deployment_spec = &deployment.spec;
+        assert_eq!(
+            deployment_spec
+                .template
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.labels.as_ref())
+                .and_then(|labels| labels.get(OBSERVABILITY_ENABLED_LABEL))
+                .map(String::as_str),
+            Some("true")
+        );
+        // The Deployment selector must omit the observability label so it stays
+        // immutable when observability is granted after create.
+        assert!(
+            !deployment_spec
+                .selector
+                .match_labels
+                .as_ref()
+                .unwrap()
+                .contains_key(OBSERVABILITY_ENABLED_LABEL)
         );
 
         let service = build_iron_proxy_service(&id, &resolved);
@@ -2844,20 +3114,12 @@ mod tests {
             &iron_proxy,
             &[control_target()],
             None,
-            true,
         );
-        let proxy_policy = &policies[1];
+        // The observability egress policy only selects proxy pods that carry
+        // the label, so relabeling a running proxy grants it.
+        let observability_policy = &policies[2];
         assert_eq!(
-            proxy_policy
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(OBSERVABILITY_ENABLED_LABEL))
-                .map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(
-            proxy_policy
+            observability_policy
                 .spec
                 .as_ref()
                 .and_then(|spec| spec.pod_selector.as_ref())
@@ -2879,8 +3141,19 @@ mod tests {
             token: "proxy-token".to_owned(),
         };
 
-        let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved, &sync, no_scheduling());
-        let pod_labels = pod.metadata.labels.as_ref().unwrap();
+        let deployment =
+            build_iron_proxy_deployment(&id, &iron_proxy, &resolved, &sync, no_scheduling());
+        let deployment_labels = deployment.metadata.labels.as_ref().unwrap();
+        assert!(!deployment_labels.contains_key(OBSERVABILITY_ENABLED_LABEL));
+        let pod_labels = deployment
+            .spec
+            .template
+            .metadata
+            .as_ref()
+            .unwrap()
+            .labels
+            .as_ref()
+            .unwrap();
         assert!(!pod_labels.contains_key(OBSERVABILITY_ENABLED_LABEL));
 
         let service = build_iron_proxy_service(&id, &resolved);
@@ -2895,7 +3168,6 @@ mod tests {
             &iron_proxy,
             &[control_target()],
             None,
-            false,
         );
         let proxy_policy = &policies[1];
         let policy_labels = proxy_policy.metadata.labels.as_ref().unwrap();
@@ -2940,7 +3212,7 @@ mod tests {
             ..Default::default()
         }];
 
-        let pod = build_iron_proxy_pod(
+        let deployment = build_iron_proxy_deployment(
             &id,
             &iron_proxy,
             &resolved,
@@ -2953,7 +3225,28 @@ mod tests {
                 priority_class_name: Some("centaur-sandbox"),
             },
         );
-        let pod_annotations = pod.metadata.annotations.as_ref().unwrap();
+        let deployment_annotations = deployment.metadata.annotations.as_ref().unwrap();
+        assert_eq!(
+            deployment_annotations
+                .get(IRON_CONTROL_PROXY_ID_ANNOTATION)
+                .map(String::as_str),
+            Some("iprx_test")
+        );
+        assert!(
+            !deployment_annotations.contains_key("karpenter.sh/do-not-disrupt"),
+            "operator pod annotations belong on the pod template, not Deployment metadata"
+        );
+        let deployment_spec = deployment.spec;
+        assert_eq!(deployment_spec.replicas, Some(1));
+        assert_eq!(deployment_spec.revision_history_limit, Some(0));
+        let pod_annotations = deployment_spec
+            .template
+            .metadata
+            .as_ref()
+            .unwrap()
+            .annotations
+            .as_ref()
+            .unwrap();
         assert_eq!(
             pod_annotations
                 .get("karpenter.sh/do-not-disrupt")
@@ -2967,7 +3260,8 @@ mod tests {
                 .map(String::as_str),
             Some("iprx_test")
         );
-        let pod_spec = pod.spec.unwrap();
+        let pod_spec = deployment_spec.template.spec.unwrap();
+        assert_eq!(pod_spec.restart_policy.as_deref(), Some("Always"));
         assert_eq!(
             pod_spec
                 .node_selector
@@ -2994,46 +3288,41 @@ mod tests {
             control_url: "http://console:3000".to_owned(),
             token: "proxy-token".to_owned(),
         };
-        let pod = build_iron_proxy_pod(&id, &iron_proxy, &resolved, &sync, no_scheduling());
-        let pod_spec = pod.spec.unwrap();
+        let deployment =
+            build_iron_proxy_deployment(&id, &iron_proxy, &resolved, &sync, no_scheduling());
+        let pod_spec = deployment.spec.template.spec.unwrap();
         assert!(pod_spec.node_selector.is_none());
         assert!(pod_spec.tolerations.is_none());
         assert!(pod_spec.runtime_class_name.is_none());
     }
 
     #[test]
-    fn resume_capability_prefers_valid_env_and_fails_closed_without_it() {
-        let mut labels = BTreeMap::new();
-        labels.insert(OBSERVABILITY_ENABLED_LABEL.to_owned(), "true".to_owned());
+    fn deployment_ready_requires_observed_generation_updated_and_ready_replicas() {
+        use k8s_openapi::api::apps::v1::DeploymentStatus;
 
-        assert!(resolve_resume_capability(
-            Some(true),
-            Some(&labels),
-            OBSERVABILITY_ENABLED_LABEL,
-            "observability",
-            "asbx-test",
-        ));
-        assert!(!resolve_resume_capability(
-            Some(false),
-            Some(&labels),
-            OBSERVABILITY_ENABLED_LABEL,
-            "observability",
-            "asbx-test",
-        ));
-        assert!(resolve_resume_capability(
-            None,
-            Some(&labels),
-            OBSERVABILITY_ENABLED_LABEL,
-            "observability",
-            "asbx-test",
-        ));
-        assert!(!resolve_resume_capability(
-            None,
-            Some(&BTreeMap::new()),
-            OBSERVABILITY_ENABLED_LABEL,
-            "observability",
-            "asbx-test",
-        ));
+        let make = |generation, observed, updated, ready| Deployment {
+            metadata: ObjectMeta {
+                generation,
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                replicas: Some(1),
+                ..Default::default()
+            },
+            status: Some(DeploymentStatus {
+                observed_generation: observed,
+                updated_replicas: updated,
+                ready_replicas: ready,
+                ..Default::default()
+            }),
+        };
+
+        assert!(deployment_ready(&make(Some(1), Some(1), Some(1), Some(1))));
+        assert!(deployment_ready(&make(Some(2), Some(2), Some(1), Some(1))));
+        assert!(!deployment_ready(&make(Some(2), Some(1), Some(1), Some(1))));
+        assert!(!deployment_ready(&make(Some(1), None, Some(1), Some(1))));
+        assert!(!deployment_ready(&make(Some(1), Some(1), Some(0), Some(1))));
+        assert!(!deployment_ready(&make(Some(1), Some(1), Some(1), Some(0))));
     }
 
     #[test]
@@ -3052,7 +3341,6 @@ mod tests {
             &iron_proxy,
             std::slice::from_ref(&control_target),
             Some(&target),
-            true,
         );
         let sandbox_egress = policies[0]
             .spec
@@ -3068,12 +3356,13 @@ mod tests {
                 .any(|rule| rule_allows_namespace_port(rule, "laminar", 8000))
         );
         let proxy_egress = policies[1].spec.as_ref().unwrap().egress.as_ref().unwrap();
+        assert!(!proxy_egress.iter().any(|rule| rule.to.is_none()));
+        let observability_egress = policies[2].spec.as_ref().unwrap().egress.as_ref().unwrap();
         assert!(
-            proxy_egress
+            observability_egress
                 .iter()
                 .any(|rule| rule_allows_namespace_port(rule, "laminar", 8000))
         );
-        assert!(!proxy_egress.iter().any(|rule| rule.to.is_none()));
 
         let policies = build_iron_proxy_network_policies(
             &id,
@@ -3081,7 +3370,6 @@ mod tests {
             &iron_proxy,
             std::slice::from_ref(&control_target),
             None,
-            true,
         );
         let sandbox_egress = policies[0]
             .spec
@@ -3114,7 +3402,6 @@ mod tests {
             &iron_proxy,
             std::slice::from_ref(&control_target),
             Some(&target),
-            false,
         );
         let sandbox_egress = policies[0].spec.as_ref().unwrap().egress.as_ref().unwrap();
         assert!(
@@ -3191,7 +3478,6 @@ mod tests {
             &iron_proxy,
             &[control_target()],
             None,
-            false,
         );
         let allows_database = |rule: &NetworkPolicyEgressRule| {
             let cidrs: Vec<&str> = rule
@@ -3232,7 +3518,6 @@ mod tests {
                 iron_proxy,
                 &[control_target()],
                 None,
-                false,
             )[1]
             .spec
             .clone()
@@ -3324,7 +3609,6 @@ mod tests {
             &iron_proxy,
             std::slice::from_ref(&control_target),
             None,
-            true,
         );
         let ingress = policies[1]
             .spec

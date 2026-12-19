@@ -58,9 +58,16 @@ pub async fn build_config(
     pool: &PgPool,
     values: SecretValues<'_>,
     subject: &Subject<'_>,
+    fallback_principal_id: Option<i64>,
     requester_id: Option<i64>,
 ) -> Result<Config> {
-    let loaded = load_credentials(pool, subject.principal_id, requester_id).await?;
+    let loaded = load_credentials(
+        pool,
+        subject.principal_id,
+        fallback_principal_id,
+        requester_id,
+    )
+    .await?;
     let mut credentials = Vec::with_capacity(loaded.len());
     for credential in loaded {
         let deliverable = if credential.kind == CredentialKind::Static {
@@ -78,6 +85,19 @@ pub async fn build_config(
     suppress(&mut credentials);
 
     let mut config = Config::default();
+    for credential in &credentials {
+        for source in &credential.sources {
+            if source.source_type == "token_broker"
+                && source.broker_access_token.is_some()
+                && let Some(expires_at) = source.broker_expires_at
+            {
+                config.earliest_broker_expiry = Some(match config.earliest_broker_expiry {
+                    Some(current) => current.min(expires_at),
+                    None => expires_at,
+                });
+            }
+        }
+    }
     for credential in credentials
         .iter()
         .filter(|credential| credential.kind == CredentialKind::Static)
@@ -122,7 +142,10 @@ pub async fn build_config(
     Ok(config)
 }
 
-fn source_value(source: &SecretSource, values: SecretValues<'_>) -> Result<Option<Value>> {
+pub(crate) fn source_value(
+    source: &SecretSource,
+    values: SecretValues<'_>,
+) -> Result<Option<Value>> {
     if source.source_type == "token_broker" {
         // A credential that has not minted an access token yet delivers nothing.
         let Some(raw) = source.broker_access_token.as_deref() else {

@@ -4,9 +4,8 @@
 //! Any principal can create a document in any source. The service names it
 //! by a UUIDv7 and records the principal as its writer; only the writer can
 //! reach it through these endpoints, and every other principal gets 404.
-//! Readers default to the writer and may name only the writer or its roles,
-//! never `public`, so a principal cannot publish to everyone's searches. Rows
-//! written directly to the table have no writer and cannot be reached here.
+//! Readers default to the writer and may name only `public`, the writer, or
+//! its roles. Rows written directly to the table have no writer and cannot be reached here.
 //! Documents are searched and read through `/query` and `/documents`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -190,7 +189,7 @@ pub async fn create(
     request.validate()?;
     let writer = writer(identity)?;
     let readers = readers(identity, &writer, request.readers.as_deref())?;
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         WITH d AS (
             INSERT INTO company_context_system.custom_documents
@@ -200,7 +199,7 @@ pub async fn create(
         )
         {SELECT}
         "#
-    ))
+    )))
     .bind(source)
     .bind(Uuid::now_v7().to_string())
     .bind(&request.title)
@@ -239,7 +238,7 @@ pub async fn list(
                 .map_err(|_| ApiError::BadRequest("before must be a document ID".to_owned()))
         })
         .transpose()?;
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         WITH d AS (
             SELECT * FROM company_context_system.custom_documents
@@ -252,7 +251,7 @@ pub async fn list(
         {SELECT}
         ORDER BY d.external_id DESC
         "#
-    ))
+    )))
     .bind(writer(identity)?)
     .bind(source)
     .bind(before)
@@ -277,7 +276,7 @@ pub async fn replace(
     request.validate()?;
     let writer = writer(identity)?;
     let readers = readers(identity, &writer, request.readers.as_deref())?;
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         WITH d AS (
             UPDATE company_context_system.custom_documents
@@ -287,7 +286,7 @@ pub async fn replace(
         )
         {SELECT}
         "#
-    ))
+    )))
     .bind(source)
     .bind(external_id)
     .bind(&request.title)
@@ -392,8 +391,8 @@ fn writer(identity: &PrincipalIdentity) -> Result<String, ApiError> {
     principal_oid(identity).ok_or(ApiError::Internal)
 }
 
-/// The requested readers, which may name only the writer and its roles, or
-/// the writer alone by default.
+/// The requested readers, which may name only everyone, the writer, and its
+/// roles, or the writer alone by default.
 fn readers(
     identity: &PrincipalIdentity,
     writer: &str,
@@ -403,12 +402,9 @@ fn readers(
         return Ok(vec![format!("principal:{writer}")]);
     };
     let allowed = custom_readers(identity);
-    if let Some(reader) = requested
-        .iter()
-        .find(|reader| *reader == "public" || !allowed.contains(reader))
-    {
+    if let Some(reader) = requested.iter().find(|reader| !allowed.contains(reader)) {
         return Err(ApiError::Forbidden(format!(
-            "reader {reader:?} is neither you nor one of your roles"
+            "reader {reader:?} is neither public, you, nor one of your roles"
         )));
     }
     Ok(requested.to_vec())
@@ -449,7 +445,6 @@ mod tests {
     use std::env;
 
     use serde_json::json;
-    use sqlx::Executor;
 
     use super::*;
     use crate::{
@@ -493,12 +488,19 @@ mod tests {
 
     async fn found(pool: &PgPool, identity: &PrincipalIdentity, query: &str) -> Vec<String> {
         let request: QueryRequest = serde_json::from_value(json!({ "query": query })).unwrap();
-        query::search(pool, None, identity, &request)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|result| result.document.text)
-            .collect()
+        query::search(
+            pool,
+            crate::test_support::text_search(pool).await,
+            None,
+            identity,
+            &request,
+        )
+        .await
+        .unwrap()
+        .results
+        .into_iter()
+        .map(|result| result.document.text)
+        .collect()
     }
 
     /// The document `identity` lists with `id`, if any.
@@ -582,6 +584,22 @@ mod tests {
         project().await.unwrap();
         assert_eq!(found(pool, &bob(), "helix").await, ["Ada prefers Helix"]);
         assert!(found(pool, &carol(), "helix").await.is_empty());
+
+        // A public document is readable by every principal.
+        let public = create(
+            pool,
+            &ada(),
+            "memory",
+            &request(json!({ "body": "Ada prefers Zed", "readers": ["public"] })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(public.readers, ["public"]);
+        project().await.unwrap();
+        assert_eq!(found(pool, &carol(), "zed").await, ["Ada prefers Zed"]);
+        delete(pool, &ada(), "memory", &public.external_id)
+            .await
+            .unwrap();
         for result in [
             delete(pool, &bob(), "memory", id).await,
             delete(pool, &ada(), "notes", id).await,
@@ -641,12 +659,10 @@ mod tests {
 
         // Rows written directly to the table have no writer to reach them.
         let imported = Uuid::now_v7().to_string();
-        pool.execute(
-            format!(
-                "INSERT INTO company_context_system.custom_documents (source, external_id, body, readers) VALUES ('memory', '{imported}', 'imported', '{{principal:prn_5CO4fITZ}}')"
-            )
-            .as_str(),
-        )
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO company_context_system.custom_documents (source, external_id, body, readers) VALUES ('memory', '{imported}', 'imported', '{{principal:prn_5CO4fITZ}}')"
+        )))
+        .execute(pool)
         .await
         .unwrap();
         assert_eq!(
@@ -675,6 +691,7 @@ mod tests {
         for readers in [
             json!(["principal:prn_5CO4fITZ", "principal:ada"]),
             json!(["role:role_1Uc5uCJR", "role:eng"]),
+            json!(["public"]),
             json!([]),
         ] {
             assert_eq!(
@@ -686,7 +703,7 @@ mod tests {
                 readers
             );
         }
-        for reader in ["public", "principal:prn_xUC2fVYG", "role:sales", "user:ada"] {
+        for reader in ["principal:prn_xUC2fVYG", "role:sales", "user:ada"] {
             assert!(
                 matches!(
                     write(json!({ "body": "note", "readers": [reader] })).await,

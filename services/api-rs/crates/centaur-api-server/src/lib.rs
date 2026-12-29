@@ -379,6 +379,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegation_identity_only_reaches_its_session_operations() {
+        for (method, path, allowed) in [
+            (Method::POST, "/api/session/agents%3Aone", true),
+            (Method::POST, "/api/session/agents%3Aone/messages", true),
+            (Method::POST, "/api/session/agents%3Aone/execute", true),
+            (Method::POST, "/api/session/agents%3Aone/interrupt", true),
+            (Method::GET, "/api/session/agents%3Aone/events", true),
+            (Method::GET, "/api/session/agents%3Aone", false),
+            (Method::GET, "/api/session/slack%3Aone/events", false),
+            (Method::POST, "/api/session/github%3Aone/execute", false),
+            (Method::POST, "/api/session/agents%3Aone/pause", false),
+            (Method::POST, "/api/workflows/events", false),
+            (Method::POST, "/api/sandboxes/drain", false),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, "Bearer fixture-only")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"harness_type":"omp"}"#))
+                .unwrap();
+            let response = build_router_with_app_state(AppState::unready(
+                ApiAuthConfig::testing_with_agents_ingress(),
+            ))
+            .oneshot(request)
+            .await
+            .unwrap();
+            // Allowed calls reach the unready runtime, the rest stop at auth.
+            assert_eq!(
+                response.status(),
+                if path.ends_with("/pause") {
+                    // This release has no pause endpoint.
+                    StatusCode::NOT_FOUND
+                } else if allowed {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn ingress_key_is_platform_scoped_and_capability_limited() {
         let authorized = format!("Bearer {}", "test-slackbot-key");
         for (request, expected) in [

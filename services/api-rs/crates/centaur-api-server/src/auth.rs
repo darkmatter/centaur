@@ -145,6 +145,11 @@ impl ApiAuthConfig {
             ));
         }
 
+        // The infrastructure Secret is also mounted by other services. Only the
+        // external coordinator holds the bearer, never the shared environment.
+        if let Some(digest) = optional_env("AGENTS_API_KEY_SHA256") {
+            callers.push(agents_caller(&digest)?);
+        }
         validate_unique_tokens(&callers)?;
         Ok(Self {
             static_callers: Arc::new(callers),
@@ -186,6 +191,15 @@ impl ApiAuthConfig {
             jwt_audience: Arc::from(DEFAULT_API_JWT_AUDIENCE),
             jwt_issuer: Arc::from(DEFAULT_API_JWT_ISSUER),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing_with_agents_ingress() -> Self {
+        let mut auth = Self::testing("fixture-jwt");
+        auth.static_callers = Arc::new(vec![
+            agents_caller(&hex::encode(Sha256::digest(b"fixture-only"))).unwrap(),
+        ]);
+        auth
     }
 
     pub(crate) fn verify_workflow_button(
@@ -271,6 +285,8 @@ impl ApiAuthConfig {
 
 #[derive(Debug, Error)]
 pub enum ApiAuthConfigError {
+    #[error("AGENTS_API_KEY_SHA256 must be a SHA-256 digest")]
+    InvalidAgentsDigest,
     #[error("{0} is required for api-rs authentication")]
     MissingEnvironment(&'static str),
     #[error("api-rs authentication keys for {first} and {second} must be distinct")]
@@ -350,6 +366,26 @@ struct IngressSpec {
     workflow_events: bool,
 }
 
+pub(crate) const AGENTS_PRINCIPAL: &str = "agents-delegation";
+
+fn agents_caller(digest: &str) -> Result<StaticCaller, ApiAuthConfigError> {
+    let mut token_digest = [0; 32];
+    hex::decode_to_slice(digest, &mut token_digest)
+        .map_err(|_| ApiAuthConfigError::InvalidAgentsDigest)?;
+    Ok(StaticCaller {
+        token_digest,
+        caller: AuthenticatedCaller {
+            class: CallerClass::Ingress,
+            identity: AGENTS_PRINCIPAL.to_owned(),
+            capabilities: [Capability::SessionsRead, Capability::SessionsWrite]
+                .into_iter()
+                .collect(),
+            platform_prefixes: Some(&["agents:"]),
+            principal_subject: None,
+        },
+    })
+}
+
 fn static_caller(
     identity: &str,
     class: CallerClass,
@@ -401,6 +437,40 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    #[test]
+    fn agents_credential_is_session_only_and_the_verifier_is_not_a_bearer() {
+        let digest = hex::encode(Sha256::digest(b"fixture-only"));
+        let mut auth = ApiAuthConfig::testing("test-jwt");
+        auth.static_callers = Arc::new(vec![agents_caller(&digest).unwrap()]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer fixture-only".parse().unwrap(),
+        );
+        let caller = auth.authenticate(&headers).unwrap();
+        assert_eq!(caller.identity(), AGENTS_PRINCIPAL);
+        assert!(caller.has_capability(Capability::SessionsRead));
+        assert!(caller.has_capability(Capability::SessionsWrite));
+        assert_eq!(caller.capabilities.len(), 2);
+        let prefixes = caller.platform_prefixes().unwrap();
+        assert!(prefixes == ["agents:"]);
+        for key in ["slack:one", "github:one", "agents-other:one"] {
+            assert!(!prefixes.iter().any(|prefix| key.starts_with(prefix)));
+        }
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {digest}").parse().unwrap(),
+        );
+        assert!(auth.authenticate(&headers).is_err());
+        assert!(agents_caller("bad").is_err());
+        assert!(
+            validate_unique_tokens(&[
+                agents_caller(&digest).unwrap(),
+                agents_caller(&digest).unwrap()
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn authenticates_console_service_jwt() {

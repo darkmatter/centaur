@@ -1047,6 +1047,18 @@ impl SessionRuntime {
         Ok(self.store.get_session_title(thread_key).await?)
     }
 
+    /// Check a service-owned session against the current principal, including
+    /// deletion and recreation of a grant under the same foreign ID.
+    pub async fn session_belongs_to(
+        &self,
+        thread_key: &ThreadKey,
+        foreign_id: &str,
+    ) -> Result<bool, SessionRuntimeError> {
+        let principal = self.iron_control.get_principal(foreign_id).await?;
+        let session = self.session(thread_key).await?;
+        Ok(session.iron_control_principal.as_deref() == Some(principal.id.as_str()))
+    }
+
     /// Load the durable session for API resource authorization.
     pub async fn session(&self, thread_key: &ThreadKey) -> Result<Session, SessionRuntimeError> {
         Ok(self.store.get_session(thread_key).await?)

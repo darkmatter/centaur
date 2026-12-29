@@ -6,7 +6,7 @@ name: darkmatter images
 # (publish-images.yml is upstream-oriented and skips owner=darkmatter.)
 on:
   push:
-    branches: [main]
+    branches: [main, omp-cutover-alphastorm]
     paths:
       - "services/api-rs/**"
       - "services/slackbotv2/**"
@@ -63,8 +63,9 @@ jobs:
           cache-from: type=gha,scope=api-rs
           cache-to: type=gha,mode=max,scope=api-rs
 
+  # A release-branch push only publishes the API. Keep the other pinned images unchanged.
   agent:
-    if: github.repository_owner == 'darkmatter'
+    if: github.repository_owner == 'darkmatter' && (github.event_name != 'push' || github.ref_name != 'omp-cutover-alphastorm')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +96,7 @@ jobs:
 
 
   console:
-    if: github.repository_owner == 'darkmatter'
+    if: github.repository_owner == 'darkmatter' && (github.event_name != 'push' || github.ref_name != 'omp-cutover-alphastorm')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -124,7 +125,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=console
 
   slackbotv2:
-    if: github.repository_owner == 'darkmatter'
+    if: github.repository_owner == 'darkmatter' && (github.event_name != 'push' || github.ref_name != 'omp-cutover-alphastorm')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +155,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=slackbotv2
 
   githubbot:
-    if: github.repository_owner == 'darkmatter'
+    if: github.repository_owner == 'darkmatter' && (github.event_name != 'push' || github.ref_name != 'omp-cutover-alphastorm')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

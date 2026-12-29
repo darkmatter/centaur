@@ -55,7 +55,7 @@ use uuid::Uuid;
 use crate::{
     ApiError,
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
-    auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
+    auth::{AGENTS_PRINCIPAL, ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     mcp::{mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_proxy::slack_proxy_router,
     types::{
@@ -511,8 +511,8 @@ async fn authorize_api_request(
 
     if let Some(prefixes) = caller.platform_prefixes()
         && route.starts_with("/api/session/")
-        && let Some(thread_key) = session_thread_key_from_request(&request)
-        && !thread_key_matches_platform(prefixes, thread_key.as_str())
+        && !session_thread_key_from_request(&request)
+            .is_some_and(|key| thread_key_matches_platform(prefixes, key.as_str()))
     {
         record_api_authentication(caller.class().as_str(), "forbidden");
         tracing::warn!(
@@ -529,6 +529,32 @@ async fn authorize_api_request(
             .into_response();
     }
 
+    if caller.class() == CallerClass::Ingress && caller.identity() == AGENTS_PRINCIPAL {
+        // Do not inherit new routes merely because they share a capability.
+        let creating = method == Method::POST && route == "/api/session/{thread_key}";
+        let allowed = matches!(
+            (&method, route.as_str()),
+            (&Method::GET, "/api/session/{thread_key}/events")
+                | (&Method::POST, "/api/session/{thread_key}/messages")
+                | (&Method::POST, "/api/session/{thread_key}/execute")
+                | (&Method::POST, "/api/session/{thread_key}/interrupt")
+        );
+        if !creating {
+            let Some(key) = session_thread_key_from_request(&request).filter(|_| allowed) else {
+                return ApiError::Forbidden("not a delegation route".to_owned()).into_response();
+            };
+            let runtime = match state.runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => return error.into_response(),
+            };
+            if !matches!(
+                runtime.session_belongs_to(&key, AGENTS_PRINCIPAL).await,
+                Ok(true)
+            ) {
+                return ApiError::Forbidden("session is not delegated".to_owned()).into_response();
+            }
+        }
+    }
     record_api_authentication(caller.class().as_str(), "authorized");
     request.extensions_mut().insert(caller);
     next.run(request).await
@@ -628,6 +654,7 @@ fn session_thread_key_from_path(path: &str) -> Option<ThreadKey> {
 
 async fn create_or_get_session(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
@@ -638,15 +665,36 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
-    let outcome = runtime
-        .create_or_get_admitted_session(
-            &thread_key,
-            &harness_type,
-            request.persona_id.as_deref(),
-            request.metadata,
-            on_harness_conflict,
-        )
-        .await?;
+    let outcome = if caller.class() == CallerClass::Ingress && caller.identity() == AGENTS_PRINCIPAL
+    {
+        if harness_type != centaur_session_core::HarnessType::Omp {
+            return Err(ApiError::Forbidden(
+                "unsupported delegation harness".to_owned(),
+            ));
+        }
+        // Never auto-provision a principal, accept a caller-selected persona
+        // or switch an existing session onto another harness.
+        runtime
+            .create_or_get_session_with_principal(
+                &thread_key,
+                &harness_type,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+                Some(AGENTS_PRINCIPAL),
+            )
+            .await?
+    } else {
+        runtime
+            .create_or_get_admitted_session(
+                &thread_key,
+                &harness_type,
+                request.persona_id.as_deref(),
+                request.metadata,
+                on_harness_conflict,
+            )
+            .await?
+    };
     Ok(Json(CreateSessionResponse {
         session: outcome.session,
         harness_switched: outcome.harness_switched,

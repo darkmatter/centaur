@@ -41,6 +41,10 @@ fn secret_type_routes_by_oid_prefix() {
         secret_type_for_oid("aas_6").map(|t| t.1),
         Some("aws_auth_secrets")
     );
+    assert_eq!(
+        secret_type_for_oid("sks_8").map(|t| t.1),
+        Some("ssh_key_secrets")
+    );
     // A bare foreign_id is not an OID — callers fall back to lookup.
     assert!(secret_type_for_oid("falconx-hmac").is_none());
 }
@@ -935,22 +939,22 @@ fn every_repo_tool_manifest_parses() {
 }
 
 #[test]
-fn real_dune_tool_parses_and_translates() {
+fn real_arkham_tool_parses_and_translates() {
     let Some(tools_dir) = repo_tools_dir() else {
         return;
     };
-    let manifest = tools::find_tool(&[tools_dir], "dune").unwrap();
-    assert_eq!(manifest.name, "dune");
+    let manifest = tools::find_tool(&[tools_dir], "arkham").unwrap();
+    assert_eq!(manifest.name, "arkham");
     let out = translate::translate(
-        "tool-dune",
+        "tool-arkham",
         &manifest.all_secrets().cloned().collect::<Vec<_>>(),
         &SourcePolicy::env(),
     );
     assert!(
         out.inputs.iter().any(
-            |i| matches!(i, SecretInput::Static(s) if s.foreign_id == "tool-dune-dune-api-key")
+            |i| matches!(i, SecretInput::Static(s) if s.foreign_id == "tool-arkham-arkham-api-key")
         ),
-        "expected the DUNE_API_KEY static secret"
+        "expected the ARKHAM_API_KEY static secret"
     );
 }
 

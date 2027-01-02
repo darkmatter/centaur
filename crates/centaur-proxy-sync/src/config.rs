@@ -6,15 +6,39 @@ use sha2::{Digest, Sha256};
 use crate::{
     ApiError,
     models::{AppState, ProxyRecord},
-    tokens::{append_api_jwt, append_sandbox_jwt},
+    tokens::{append_centaur_id_tokens, append_codemode_sandbox_token, append_sandbox_token},
 };
 
 pub(crate) async fn build_config(
     state: &AppState,
     proxy: &ProxyRecord,
-    principal_id: i64,
     now: i64,
 ) -> Result<Config, ApiError> {
+    let mut config = assemble_config(state, proxy).await?;
+    append_sandbox_token(state, proxy, &mut config, now).await?;
+    append_centaur_id_tokens(state, proxy, &mut config, now)?;
+    Ok(config)
+}
+
+/// The configuration the Code Mode tenant route receives: the same credentials
+/// and requester wrappers, with the windowed Code Mode token appended.
+pub(crate) async fn build_codemode_config(
+    state: &AppState,
+    proxy: &ProxyRecord,
+    now: i64,
+) -> Result<Config, ApiError> {
+    let mut config = assemble_config(state, proxy).await?;
+    append_codemode_sandbox_token(state, proxy, &mut config, now).await?;
+    append_centaur_id_tokens(state, proxy, &mut config, now)?;
+    Ok(config)
+}
+
+/// The stored credentials for the record's principal and requester, without any
+/// token the caller mints.
+async fn assemble_config(state: &AppState, proxy: &ProxyRecord) -> Result<Config, ApiError> {
+    let Some(principal_id) = proxy.principal_id else {
+        return Ok(Config::default());
+    };
     let subject = Subject {
         principal_id,
         principal: proxy.principal.as_ref(),
@@ -23,16 +47,14 @@ pub(crate) async fn build_config(
         slack_history_channel_ids: &proxy.slack_history_channel_ids,
         proxy_labels: &proxy.labels,
     };
-    let mut config = centaur_console_db::build_config(
+    Ok(centaur_console_db::build_config(
         &state.pool,
         SecretValues::Live(&state.encryption),
         &subject,
+        proxy.fallback_principal_id,
         proxy.requester_principal_id,
     )
-    .await?;
-    append_api_jwt(state, proxy, &mut config, now).await?;
-    append_sandbox_jwt(state, proxy, &mut config, now)?;
-    Ok(config)
+    .await?)
 }
 
 pub(crate) fn config_hash(proxy: &ProxyRecord, config: &Value) -> Result<String, ApiError> {
@@ -52,6 +74,12 @@ pub(crate) fn config_hash(proxy: &ProxyRecord, config: &Value) -> Result<String,
         timestamp(proxy.principal_assigned_at),
     );
     payload.insert("proxy_labels".to_owned(), proxy.labels.clone());
+    if let Some(fallback_id) = proxy.fallback_principal_id {
+        payload.insert(
+            "fallback_principal".to_owned(),
+            Value::String(oid("prn", fallback_id)),
+        );
+    }
     if proxy.requester_principal_id.is_some() {
         payload.insert(
             "requester_principal".to_owned(),
@@ -65,9 +93,35 @@ pub(crate) fn config_hash(proxy: &ProxyRecord, config: &Value) -> Result<String,
             timestamp(proxy.requester_principal_assigned_at),
         );
     }
+    normalize_id_token_secrets_for_hash(&mut payload);
     let canonical = serde_json::to_vec(&Value::Object(payload))
         .map_err(|_| ApiError::internal("config serialization failed"))?;
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
+}
+
+/// Replace each `X-Centaur-Id-Token` JWT value with its deterministic
+/// `header.payload` signing input before hashing so randomized ES384
+/// signatures stay stable across proxy-sync replicas within the same window.
+fn normalize_id_token_secrets_for_hash(payload: &mut serde_json::Map<String, Value>) {
+    let Some(secrets) = payload.get_mut("secrets").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for secret in secrets {
+        let is_id_token = secret
+            .pointer("/inject/header")
+            .and_then(Value::as_str)
+            .is_some_and(crate::tokens::is_reserved_id_token_header);
+        if !is_id_token {
+            continue;
+        }
+        if let Some(value) = secret.pointer_mut("/source/value")
+            && let Some(jwt) = value.as_str()
+            && let Some((signing_input, _sig)) = jwt.rsplit_once('.')
+            && signing_input.contains('.')
+        {
+            *value = Value::String(signing_input.to_owned());
+        }
+    }
 }
 
 fn timestamp(value: Option<DateTime<Utc>>) -> Value {

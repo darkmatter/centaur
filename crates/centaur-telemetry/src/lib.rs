@@ -50,6 +50,7 @@ pub const SESSION_EXECUTIONS_TOTAL: &str = "centaur_session_executions_total";
 pub const SESSION_EXECUTION_DURATION_SECONDS: &str = "centaur_session_execution_duration_seconds";
 pub const SESSION_FIRST_TOKEN_LATENCY_SECONDS: &str = "centaur_session_first_token_latency_seconds";
 pub const SESSION_FAILURES_TOTAL: &str = "centaur_session_failures_total";
+pub const SESSION_STDOUT_LINES_DROPPED_TOTAL: &str = "centaur_session_stdout_lines_dropped_total";
 pub const SANDBOX_OPERATIONS_TOTAL: &str = "centaur_sandbox_operations_total";
 pub const SANDBOX_STARTUP_DURATION_SECONDS: &str = "centaur_sandbox_startup_duration_seconds";
 pub const SANDBOX_WARM_POOL_CLAIMS_TOTAL: &str = "centaur_sandbox_warm_pool_claims_total";
@@ -66,6 +67,7 @@ pub const ETL_BACKFILL_JOB_AGE_SECONDS: &str = "etl_backfill_job_age_seconds";
 pub const COMPANY_CONTEXT_DOCUMENTS_CHANGED_TOTAL: &str = "company_context_documents_changed_total";
 pub const COMPANY_CONTEXT_PROJECTION_LAG_SECONDS: &str = "company_context_projection_lag_seconds";
 pub const WORKFLOW_RUNS_TOTAL: &str = "workflow_runs_total";
+pub const WORKFLOW_ABSURD_CLEANUP_DELETED_TOTAL: &str = "workflow_absurd_cleanup_deleted_total";
 pub const WORKFLOW_QUEUE_TASKS: &str = "workflow_queue_tasks";
 pub const WORKFLOW_QUEUE_TASKS_BY_WORKFLOW: &str = "workflow_queue_tasks_by_workflow";
 pub const WORKFLOW_QUEUE_OLDEST_TASK_AGE_SECONDS: &str = "workflow_queue_oldest_task_age_seconds";
@@ -136,10 +138,14 @@ pub enum TelemetryError {
 
 impl TelemetryConfig {
     pub fn from_env() -> Self {
+        Self::from_env_with_service_name(DEFAULT_SERVICE_NAME)
+    }
+
+    pub fn from_env_with_service_name(default_service_name: &str) -> Self {
         let service_name = env::var("OTEL_SERVICE_NAME")
             .ok()
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_owned());
+            .unwrap_or_else(|| default_service_name.to_owned());
         let environment = first_nonempty_env(&["CENTAUR_ENVIRONMENT", "DEPLOY_ENV", "ENVIRONMENT"])
             .unwrap_or_else(|| "local".to_owned());
         let rust_log = env::var("RUST_LOG")
@@ -184,6 +190,14 @@ impl TraceExporter {
 }
 
 impl TelemetryGuard {
+    /// Returns an OpenTelemetry tracer backed by the initialized OTLP provider,
+    /// or `None` when OTLP trace export is disabled.
+    pub fn tracer(&self, name: &'static str) -> Option<opentelemetry_sdk::trace::SdkTracer> {
+        self.tracer_provider
+            .as_ref()
+            .map(|provider| provider.tracer(name))
+    }
+
     pub fn shutdown(mut self) {
         if let Some(provider) = self.tracer_provider.take()
             && let Err(error) = provider.shutdown()
@@ -320,6 +334,11 @@ pub fn record_session_failure(harness: &str, failure_class: &str) {
     .increment(1);
 }
 
+/// A sandbox stdout line no execution owns, which no client will ever see.
+pub fn record_session_stdout_line_dropped(reason: &'static str) {
+    metrics::counter!(SESSION_STDOUT_LINES_DROPPED_TOTAL, "reason" => reason).increment(1);
+}
+
 pub fn record_sandbox_operation(backend: &str, operation: &'static str, status: &'static str) {
     metrics::counter!(
         SANDBOX_OPERATIONS_TOTAL,
@@ -373,6 +392,15 @@ pub fn record_workflow_run(queue: &str, workflow_name: &str, status: &'static st
         "status" => status,
     )
     .increment(1);
+}
+
+pub fn record_absurd_cleanup_deleted(queue: &str, kind: &'static str, count: u64) {
+    metrics::counter!(
+        WORKFLOW_ABSURD_CLEANUP_DELETED_TOTAL,
+        "queue" => queue.to_owned(),
+        "kind" => kind,
+    )
+    .increment(count);
 }
 
 pub fn set_workflow_queue_tasks(queue: &str, state: &str, value: f64) {
@@ -440,13 +468,10 @@ pub fn http_status_class(status: u16) -> &'static str {
     }
 }
 
-/// W3C `traceparent` for a tracing span, when the OpenTelemetry layer is
-/// installed and the span carries a valid trace context. The sampled flag is
-/// always `01`: downstream harness exporters (codex OTLP) must keep emitting
+/// Format a valid OpenTelemetry `SpanContext` as a W3C `traceparent` header.
+/// The sampled flag is always `01`: downstream exporters must keep emitting
 /// usage/cost spans regardless of any upstream sampling decision.
-pub fn traceparent_for_span(span: &tracing::Span) -> Option<String> {
-    let context = span.context();
-    let span_context = context.span().span_context().clone();
+pub fn format_traceparent(span_context: &SpanContext) -> Option<String> {
     if !span_context.is_valid() {
         return None;
     }
@@ -457,46 +482,50 @@ pub fn traceparent_for_span(span: &tracing::Span) -> Option<String> {
     ))
 }
 
-/// Assign a W3C `traceparent` as the remote parent of a not-yet-entered span.
-pub fn set_span_parent_from_traceparent(span: &tracing::Span, traceparent: &str) -> bool {
+/// W3C `traceparent` for a tracing span, when the OpenTelemetry layer is
+/// installed and the span carries a valid trace context.
+pub fn traceparent_for_span(span: &tracing::Span) -> Option<String> {
+    let context = span.context();
+    format_traceparent(context.span().span_context())
+}
+
+/// Parse a W3C `traceparent` header into a remote, sampled `SpanContext`.
+pub fn parse_traceparent(traceparent: &str) -> Option<SpanContext> {
     let mut parts = traceparent.trim().split('-');
-    let Some(version) = parts.next() else {
-        return false;
-    };
-    let (Some(trace_id), Some(parent_span_id), Some(flags)) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
     if parts.next().is_some()
         || version.len() != 2
         || flags.len() != 2
         || !version.chars().all(|ch| ch.is_ascii_hexdigit())
         || !flags.chars().all(|ch| ch.is_ascii_hexdigit())
     {
-        return false;
+        return None;
     }
-    let Some(parent_context) = remote_parent_context(trace_id, parent_span_id) else {
-        return false;
-    };
-    span.set_parent(parent_context).is_ok()
-}
-
-fn remote_parent_context(trace_id: &str, parent_span_id: &str) -> Option<Context> {
     let trace_id = normalize_trace_id_hex(trace_id)?;
     let trace_id = TraceId::from_hex(&trace_id).ok()?;
     let parent_span_id = SpanId::from_hex(parent_span_id).ok()?;
     if trace_id == TraceId::INVALID || parent_span_id == SpanId::INVALID {
         return None;
     }
-    let span_context = SpanContext::new(
+    Some(SpanContext::new(
         trace_id,
         parent_span_id,
         TraceFlags::SAMPLED,
         true,
         TraceState::default(),
-    );
-    Some(Context::new().with_remote_span_context(span_context))
+    ))
+}
+
+/// Assign a W3C `traceparent` as the remote parent of a not-yet-entered span.
+pub fn set_span_parent_from_traceparent(span: &tracing::Span, traceparent: &str) -> bool {
+    let Some(span_context) = parse_traceparent(traceparent) else {
+        return false;
+    };
+    span.set_parent(Context::new().with_remote_span_context(span_context))
+        .is_ok()
 }
 
 fn normalize_trace_id_hex(trace_id: &str) -> Option<String> {
@@ -548,6 +577,10 @@ pub fn init_telemetry(config: TelemetryConfig) -> Result<TelemetryGuard, Telemet
 }
 
 fn describe_metrics() {
+    metrics::describe_counter!(
+        SESSION_STDOUT_LINES_DROPPED_TOTAL,
+        "Sandbox stdout lines dropped because no execution owned them."
+    );
     metrics::describe_counter!(
         HTTP_REQUESTS_TOTAL,
         "Total HTTP requests served by the Rust API."
@@ -644,6 +677,10 @@ fn describe_metrics() {
     metrics::describe_counter!(
         WORKFLOW_RUNS_TOTAL,
         "Workflow runs by queue, workflow name, and terminal status."
+    );
+    metrics::describe_counter!(
+        WORKFLOW_ABSURD_CLEANUP_DELETED_TOTAL,
+        "Expired Absurd rows deleted by queue and kind (checkpoints or tasks)."
     );
     metrics::describe_gauge!(
         WORKFLOW_QUEUE_TASKS,

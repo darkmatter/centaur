@@ -1,9 +1,10 @@
+import type { GitHubAdapter } from "@chat-adapter/github";
 import type { GithubbotOptions } from "./types";
 
 /**
  * Authorization gate for the conversational (comment) path. A comment that
  * @-mentions the bot drives an agent turn in a write-capable sandbox and posts a
- * transcript back, so only sufficiently-trusted authors may trigger it —
+ * concise public reply back, so only sufficiently-trusted authors may trigger it —
  * otherwise any commenter (anyone on a public repo) could steer the agent and
  * read back its tool output. The lifecycle paths (assignment, review-request)
  * are already gated by GitHub permissions, so this applies only to comment
@@ -59,4 +60,22 @@ export function isCommentAuthorAllowed(
   const association = authorAssociationFromRaw(raw);
   if (!association) return false;
   return allowed.includes(association.toUpperCase());
+}
+
+/**
+ * Whether a repository is private. The chain of thought carries tool commands
+ * and their output, so it is posted only where every reader already has access.
+ * Fails closed: an unreadable repository counts as public.
+ */
+export async function isPrivateRepository(
+  octokit: GitHubAdapter["octokit"],
+  owner: string,
+  repo: string,
+): Promise<boolean> {
+  try {
+    const { data } = await octokit.rest.repos.get({ owner, repo });
+    return data.private === true;
+  } catch {
+    return false;
+  }
 }

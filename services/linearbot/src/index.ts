@@ -16,6 +16,7 @@ import {
   type Thread,
 } from "chat";
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 
 import { reasoningEffortFor } from "./reasoning-effort";
 import pg from "pg";
@@ -116,6 +117,9 @@ const RENDER_RETRY_INITIAL_DELAY_MS = 250;
 const RENDER_RETRY_MAX_DELAY_MS = 5_000;
 const POSTGRES_CONNECT_INITIAL_DELAY_MS = 250;
 const POSTGRES_CONNECT_MAX_DELAY_MS = 10_000;
+// Linear documents no maximum payload, so this leaves ample room for an issue
+// with a long description. The body is held in memory to check its signature.
+export const MAX_WEBHOOK_BODY_BYTES = 5 * 1024 * 1024;
 
 export function createLinearbot(options: LinearbotOptions): Linearbot {
   const userName = options.userName ?? "centaur";
@@ -267,7 +271,11 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
       status: response.status,
     });
   };
-  app.post("/api/webhooks/linear", handleLinearWebhook);
+  app.post(
+    "/api/webhooks/linear",
+    bodyLimit({ maxSize: MAX_WEBHOOK_BODY_BYTES }),
+    handleLinearWebhook,
+  );
 
   // Connect the Postgres state at startup (retrying past the pod's network
   // race) and initialize the adapter, so the message path is live before the

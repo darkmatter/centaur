@@ -70,6 +70,7 @@ export function handleBodyMention(
     startedAtMs: nowMs(),
     threadId: threadKey,
   };
+
   if (!authorized) {
     traceLog(options, "githubbot_body_mention_unauthorized_skipped", trace, {
       association: association ?? "unknown",
